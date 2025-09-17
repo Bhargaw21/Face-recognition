@@ -4,99 +4,96 @@ import os
 import pickle
 import numpy as np
 import warnings
+import time
 
-# Basic performance tweaks to make things run a lot faster:
-#   1. Process each video frame at 1/4 resolution (though still display it at full resolution)
-#   2. Only detect faces in every other frame of video.
+# Confidence threshold (tune if needed)
+CONFIDENCE_THRESHOLD = 0.7
 
-# Get a reference to webcam #0 (the default one)
-video_capture = cv2.VideoCapture(0)
+# Create folder for unknown faces if not exists
+os.makedirs("unknown-faces", exist_ok=True)
 
-# Load Face Recogniser classifier
-fname = 'classifier.pkl'
+# Track last saved unknown
+last_saved_time = 0
+SAVE_INTERVAL = 5  # seconds
+
+# Load classifier
+fname = "classifier.pkl"
 if os.path.isfile(fname):
-    with open(fname, 'rb') as f:
+    with open(fname, "rb") as f:
         (le, clf) = pickle.load(f)
 else:
-    print('\x1b[0;37;43m' + "Classifier '{}' does not exist".format(fname) + '\x1b[0m')
+    print('\x1b[0;37;43m' + f"Classifier '{fname}' does not exist" + '\x1b[0m')
     quit()
 
-# Initialize some variables
+# Webcam capture
+video_capture = cv2.VideoCapture(0)
+
 face_locations = []
 face_encodings = []
-face_names = []
+predictions = []
 process_this_frame = True
-
 
 with warnings.catch_warnings():
     warnings.simplefilter("ignore")
     while True:
-        # Grab a single frame of video
         ret, frame = video_capture.read()
+        if not ret:
+            print("[ERROR] Failed to grab frame from webcam.")
+            break
 
-        # Resize frame of video to 1/4 size for faster face recognition processing
+        # Resize for speed (1/4 scale)
         small_frame = cv2.resize(frame, (0, 0), fx=0.25, fy=0.25)
 
-        # Only process every other frame of video to save time
         if process_this_frame:
-            # Find all the faces and face encodings in the current frame of video
             face_locations = face_recognition_api.face_locations(small_frame)
             face_encodings = face_recognition_api.face_encodings(small_frame, face_locations)
 
-            face_names = []
             predictions = []
-            if len(face_encodings) > 0:
-                closest_distances = clf.kneighbors(face_encodings, n_neighbors=1)
+            for face_encoding, loc in zip(face_encodings, face_locations):
+                probs = clf.predict_proba(face_encoding.reshape(1, -1)).ravel()
+                maxI = np.argmax(probs)
+                person = le.inverse_transform([maxI])[0]
+                confidence = probs[maxI]
 
-                is_recognized = [closest_distances[0][i][0] <= 0.5 for i in range(len(face_locations))]
+                if confidence >= CONFIDENCE_THRESHOLD:
+                    label = f"{person.title()} ({confidence*100:.2f}%)"
+                else:
+                    label = "Unknown"
 
-                # predict classes and cull classifications that are not with high confidence
-                predictions = [(le.inverse_transform(int(pred)).title(), loc) if rec else ("Unknown", loc) for pred, loc, rec in
-                               zip(clf.predict(face_encodings), face_locations, is_recognized)]
+                    # Save unknown face only every SAVE_INTERVAL seconds
+                    current_time = time.time()
+                    if current_time - last_saved_time > SAVE_INTERVAL:
+                        top, right, bottom, left = loc
+                        top *= 4; right *= 4; bottom *= 4; left *= 4
+                        face_img = frame[top:bottom, left:right]
 
-            # # Predict the unknown faces in the video frame
-            # for face_encoding in face_encodings:
-            #     face_encoding = face_encoding.reshape(1, -1)
-            #
-            #     # predictions = clf.predict(face_encoding).ravel()
-            #     # person = le.inverse_transform(int(predictions[0]))
-            #
-            #     predictions = clf.predict_proba(face_encoding).ravel()
-            #     maxI = np.argmax(predictions)
-            #     person = le.inverse_transform(maxI)
-            #     confidence = predictions[maxI]
-            #     print(person, confidence)
-            #     if confidence < 0.7:
-            #         person = 'Unknown'
-            #
-            #     face_names.append(person.title())
+                        filename = os.path.join("unknown-faces", f"unknown_{int(current_time)}.jpg")
+                        cv2.imwrite(filename, face_img)
+                        print(f"[INFO] Saved unknown face to {filename}")
+                        last_saved_time = current_time
+
+                predictions.append((label, loc))
 
         process_this_frame = not process_this_frame
 
+        # Draw results
+        for label, (top, right, bottom, left) in predictions:
+            # Scale back face boxes
+            top *= 4; right *= 4; bottom *= 4; left *= 4
 
-        # Display the results
-        for name, (top, right, bottom, left) in predictions:
-            # Scale back up face locations since the frame we detected in was scaled to 1/4 size
-            top *= 4
-            right *= 4
-            bottom *= 4
-            left *= 4
-
-            # Draw a box around the face
+            # Draw rectangle + label
             cv2.rectangle(frame, (left, top), (right, bottom), (0, 0, 255), 2)
-
-            # Draw a label with a name below the face
             cv2.rectangle(frame, (left, bottom - 35), (right, bottom), (0, 0, 255), cv2.FILLED)
-            font = cv2.FONT_HERSHEY_DUPLEX
-            cv2.putText(frame, name, (left + 6, bottom - 6), font, 1.0, (255, 255, 255), 1)
+            cv2.putText(frame, label, (left + 6, bottom - 6),
+                        cv2.FONT_HERSHEY_DUPLEX, 0.9, (255, 255, 255), 1)
 
-        # Display the resulting image
-        cv2.imshow('Video', frame)
+        # Show video window
+        cv2.imshow("Video", frame)
 
-        # Hit 'q' on the keyboard to quit!
+        # Quit with 'q'
         if cv2.waitKey(1) & 0xFF == ord('q'):
             break
 
-    # Release handle to the webcam
-    video_capture.release()
-    cv2.destroyAllWindows()
+# Cleanup
+video_capture.release()
+cv2.destroyAllWindows()
